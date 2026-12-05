@@ -52,7 +52,7 @@ class PanoRenderer(
     companion object {
         private const val TAG = "PanoRenderer"
         const val DEFAULT_FOV = 75f
-        const val MAX_FOV = 100f
+        const val MAX_FOV = 110f
         private const val MAX_PITCH = 89f
         private const val TILE_PAD = 8
         private const val MAX_CELL_DEG = 2.0
@@ -85,13 +85,15 @@ class PanoRenderer(
     // ---- camera (touched from UI thread and GL thread)
     @Volatile private var yaw = 0f
     @Volatile private var pitch = 0f
-    @Volatile private var fov = DEFAULT_FOV          // degrees, along the SHORT screen side
+    @Volatile private var fov = DEFAULT_FOV          // degrees, VERTICAL field of view
     @Volatile private var fovTarget = DEFAULT_FOV
     @Volatile private var minFov = 12f
     @Volatile private var yawVel = 0f
     @Volatile private var pitchVel = 0f
     @Volatile private var viewW = 1
     @Volatile private var viewH = 1
+    @Volatile private var pxPerDegImg = 0.0          // image pixels per degree (set when image is known)
+    @Volatile private var lastUploadFailed = false
     private var lastNanos = 0L
 
     // ---- GL state (GL thread only)
@@ -111,9 +113,18 @@ class PanoRenderer(
     // =============================================================== input API (UI thread)
 
     private fun degPerPixel(): Float {
-        val shortPx = max(1, min(viewW, viewH)).toFloat()
-        val rad = 2.0 * tan(Math.toRadians(fov.toDouble() / 2.0)) / shortPx
+        val h = max(1, viewH).toFloat()
+        val rad = 2.0 * tan(Math.toRadians(fov.toDouble() / 2.0)) / h
         return Math.toDegrees(rad).toFloat()
+    }
+
+    /** Zoom-in limit: ~3 screen pixels per image pixel, computed once view size + image size are known. */
+    private fun updateMinFov() {
+        val ppd = pxPerDegImg
+        if (ppd <= 0.0) return
+        minFov = (max(1, viewH) / (3.0 * ppd)).toFloat().coerceIn(4f, 30f)
+        if (fov < minFov) fov = minFov
+        if (fovTarget < minFov) fovTarget = minFov
     }
 
     private fun wrapYaw(v: Float): Float {
@@ -187,6 +198,7 @@ class PanoRenderer(
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         viewW = max(1, width)
         viewH = max(1, height)
+        updateMinFov()
         GLES30.glViewport(0, 0, width, height)
     }
 
@@ -223,9 +235,7 @@ class PanoRenderer(
         val base = baseMesh
         if (base != null) {
             val aspect = viewW.toFloat() / viewH.toFloat()
-            val fovY = if (aspect >= 1f) fov else
-                Math.toDegrees(2.0 * atan(tan(Math.toRadians(fov.toDouble() / 2.0)) / aspect)).toFloat()
-            Matrix.perspectiveM(proj, 0, fovY, aspect, 0.05f, 10f)
+            Matrix.perspectiveM(proj, 0, fov, aspect, 0.05f, 10f)
             val yr = Math.toRadians(yaw.toDouble())
             val pr = Math.toRadians(pitch.toDouble())
             Matrix.setLookAtM(
@@ -334,7 +344,7 @@ class PanoRenderer(
         val mi = ActivityManager.MemoryInfo()
         am.getMemoryInfo(mi)
         // ~15% of RAM for textures (RGBA + mipmaps = 5.4 bytes/px), clamped.
-        val budgetPx = (mi.totalMem * 0.15 / 5.4).toLong().coerceIn(32_000_000L, 150_000_000L)
+        val budgetPx = (mi.totalMem * 0.15 / 5.4).toLong().coerceIn(64_000_000L, 200_000_000L)
         val t = Thread({ loaderMain(myGen, tileLimit, budgetPx) }, "pano-loader")
         t.isDaemon = true
         t.priority = Thread.NORM_PRIORITY - 1
@@ -358,13 +368,8 @@ class PanoRenderer(
             }
 
             // Don't allow zooming far beyond the real pixel density.
-            val pxPerDeg = w / (360.0 * geo.w)
-            val shortPx = max(1, min(viewW, viewH)).toFloat()
-            minFov = (shortPx / (3.5 * pxPerDeg)).toFloat().coerceIn(4f, 30f)
-            if (fov < minFov) {
-                fov = minFov
-                fovTarget = minFov
-            }
+            pxPerDegImg = w / (360.0 * geo.w)
+            updateMinFov()
 
             // ---- 1) base texture (single, <= tileLimit)
             var baseSample = 1
@@ -420,6 +425,7 @@ class PanoRenderer(
             }
             try {
                 var n = 0
+                var failed = 0
                 for (t in order) {
                     if (cancelled()) return
                     val ix0 = t[0] * innerW
@@ -440,10 +446,14 @@ class PanoRenderer(
                     }
                     if (bmp != null) {
                         val md = buildMesh(geo, w, h, ix0, iy0, ix1, iy1, rx0, ry0, rx1, ry1)
+                        lastUploadFailed = false
                         if (!uploadSync(myGen, bmp, md, false)) return
+                        if (lastUploadFailed) failed++
+                    } else {
+                        failed++
                     }
                 }
-                onStatus(null)
+                onStatus(if (failed > 0) "HD incomplete: $failed tile(s) failed" else null)
             } finally {
                 decoder.recycle()
             }
@@ -479,6 +489,7 @@ class PanoRenderer(
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "upload failed", t)
+                lastUploadFailed = true
             } finally {
                 bmp.recycle()
                 latch.countDown()
